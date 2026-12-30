@@ -90,7 +90,7 @@ msbuild ..\..\driver\hvi\hh2vi.vcxproj /p:Configuration=NT      /p:Platform=x64
 
 ## Usage
 
-1. Load the matching hypervisor driver
+1. Put hh2hv.sys (AMD) or hh2vi.sys (Intel) next to hh2spoofer.exe, then click Load Driver (kdmapper) on the SETUP tab - the bundled kdmapper maps it
 2. Launch `hh2spoofer.exe`
 3. Status shows **CONNECTED** when the HV is detected
 4. Check the items you want to spoof, click **Spoof Selected**
@@ -103,7 +103,8 @@ msbuild ..\..\driver\hvi\hh2vi.vcxproj /p:Configuration=NT      /p:Platform=x64
 hh2spoofer/
   CMakeLists.txt
   setup.bat
-  src/                     main / gui / spoofer / cleaner / hvbridge / utils
+  kdmapper/                # kdmapper sources (TheCruZ/kdmapper), compiled into the exe
+  src/                     main / gui / spoofer / cleaner / hvbridge / utils / hvloader (kdmapper wrapper)
   driver/
     svm_anti_detect.*      AMD SVM anti-detection module (WDK)
     vmx_anti_detect.*      Intel VT-x anti-detection module (WDK)

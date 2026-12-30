@@ -1,5 +1,6 @@
 #include "gui.h"
 #include "utils.h"
+#include "hvloader.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
@@ -258,6 +259,24 @@ void GUI::RenderSetup() {
         }
     }
     if (busy_.load()) ImGui::EndDisabled();
+
+    if (!hv_connected_)
+    {
+        ImGui::Spacing();
+        if (busy_.load()) ImGui::BeginDisabled();
+        if (ImGui::Button("Load Driver (kdmapper)", {190, 30})) {
+            RunAsync([this]() {
+                std::string msg;
+                bool ok = HVLoader::Load(msg);
+                PushLog(msg);
+                hv_connected_ = HVBridge::IsLoaded();
+                setup_probed_ = false;
+                if (hv_connected_) HVBridge::ResetCachedProcess();
+            });
+        }
+        if (busy_.load()) ImGui::EndDisabled();
+    }
+
     if (secboot != 0) {
         ImGui::Spacing();
         ImGui::TextColored({0.6f, 0.5f, 0.2f, 1.0f}, "Secure Boot is ON. Disable in BIOS settings.");
