@@ -1,0 +1,38 @@
+# Build
+build/
+out/
+x64/
+Release/
+Debug/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.log
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CMakeSettings.json
+
+# Visual Studio
+.vs/
+*.vcxproj.user
+*.suo
+*.sdf
+*.opensdf
+
+# Dependencies (fetched by setup.bat)
+vendor/
+
+# Backup
+hh2_backup.dat
+hh2spoofer_backup.dat
+dxcache.bin
+
+# OS
+Thumbs.db
+Desktop.ini

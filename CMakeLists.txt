@@ -38,7 +38,16 @@ target_link_libraries(hh2spoofer PRIVATE
     iphlpapi
     ole32
     uuid
+    bcrypt
+    cfgmgr32
+    crypt32
+    netapi32
 )
+
+if(MSVC)
+    target_link_options(hh2spoofer PRIVATE
+        "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+endif()
 
 target_compile_definitions(hh2spoofer PRIVATE
     WIN32_LEAN_AND_MEAN

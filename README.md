@@ -1,58 +1,51 @@
 # hh2spoofer
 
-Hypervisor-based HWID spoofer for gaming. Uses AMD SVM with NPT shadow pages to spoof hardware identifiers at the physical memory level, invisible to kernel-mode anticheats. Built with Dear ImGui + DirectX 11.
+Hypervisor-based HWID spoofer for gaming. Ships an AMD SVM hypervisor driver (`driver\hv`, built on memhv), an Intel VT-x hypervisor driver (`driver\hvi`, built on SimpleVisor), and a usermode registry spoofer that shares one per-session identity with the hypervisor path. Built with Dear ImGui + DirectX 11.
 
-> **CREATE A SYSTEM RESTORE POINT BEFORE RUNNING THIS SPOOFER.** This tool writes to critical system registry keys (SMBIOS, disk controllers, network adapters, GPU class, EDID, event logs). If something goes wrong, a restore point lets you roll back without reinstalling Windows.
+> **CREATE A SYSTEM RESTORE POINT BEFORE RUNNING THIS SPOOFER.** This tool writes to critical system registry keys (SMBIOS, disk serials, network adapters, GPU class, EDID). If something goes wrong, a restore point lets you roll back without reinstalling Windows.
+
+## What is verified and what is not
+
+- Two audit rounds were done (`docs/AUDIT_REPORT.md`). All findings are addressed in code; nothing here has been run in a VM or in-game on a live host.
+- The **memory-spoof engine is implemented in both drivers** (NPT on AMD, EPT on Intel): hypercalls 100 SMBIOS, 101 disk serial, 102 MAC queue a request, a kernel worker scans physical RAM (MmMapIoSpaceEx), builds 4 KB shadow pages, and the VMEXIT handler installs them with 4 KB page splitting + TLB flush (VMCB TlbControl / INVEPT) ; 106 UnspoofAll restores the original entries. 103–105/107 still answer `0xFFFF`. This code is compile-checked only and has not been run in a VM.
 
 ## How It Works
 
-The spoofer runs on top of an AMD SVM hypervisor. When you click Spoof, it:
-
-1. Issues VMMCALL hypercalls to the hypervisor
-2. The HV scans physical memory for your real hardware identifiers
-3. Installs NPT (Nested Page Table) shadow pages that remap reads to spoofed data
-4. Any kernel or usermode query to those physical pages sees the fake values
-5. Registry cleanup runs alongside to cover usermode-level traces
-
-The host OS and all anticheats read the spoofed values directly from hardware — no hooks, no patches, no detectable modifications.
+1. One coherent hardware identity is built per session (`Spoofer::Identity`): a curated board profile (system/board manufacturer + product, BIOS vendor/version/date, SKU/family/revision), serials, a v4 SMBIOS UUID, and a derived ComputerHardwareId.
+2. `Spoof Selected` applies it:
+   - registry BIOS/SMBIOS values + rebuilt `HARDWARE\...\SMBiosData` raw table (same identity, correct string lengths, Type 1 UUID bytes);
+   - disk serials: one new serial per physical disk (length/character class preserved) applied to Enum (IDE/SCSI/NVME), `Device Parameters`, `Device Parameters\Disk` and `DEVICEMAP\Scsi`;
+   - MAC: physical adapters only, vendor-matched OUI, `NetworkAddress` + checked disable/enable cycle;
+   - MachineGuid / BuildGUID (v4 lowercase), ProductId, InstallDate (last 30–600 days), SQMClient MachineId, HwProfileGuid, Dhcpv6DUID (DUID-LLT with the physical MAC);
+   - ComputerHardwareId(s) derived from the SMBIOS UUID; SystemBiosVersion synced;
+   - GPU: VBIOS string per adapter reused in every mirror copy, AOCID when present; vendor shader caches cleaned;
+   - Monitors: coherent numeric + descriptor EDID serial, checksum recomputed;
+   - Crash artifacts: WER archives + minidump via known folders.
+3. When the driver is loaded: HV SMBIOS hypercall is issued with the same identity (serial/UUID/manufacturer/product/board/chassis — the HV payload does not carry BIOS vendor/version/date or board strings), NPT/EPT disk & MAC hypercalls are attempted and logged as unavailable on this driver build.
+4. Every registry value is backed up before its write (DPAPI-encrypted, typed, `%LOCALAPPDATA%\Microsoft\Windows\Caches\cache.bin`). A failed backup skips that write. A failed backup file read refuses to overwrite the existing backup.
+5. `Unspoof All` calls the HV unspoof, then restores the registry in reverse order; the backup is cleared only when every entry restored.
 
 ## Features
 
-### NPT Spoofing (Hypervisor)
-- **SMBIOS** — serial, UUID, manufacturer, product, board serial, chassis serial
-- **Disk Serials** — physical memory pattern scan + NPT shadow remap
-- **MAC Address** — physical memory pattern scan + NPT shadow remap
-- Cross-core TLB flush via generation counter
-- Atomic pool allocators for concurrent VMEXIT safety
-- Pre-allocated contiguous memory buffers (no stack overflow in host context)
+### Drivers
+- **AMD SVM** (`driver\hv\hh2hv.sys`, memhv base): per-CPU VMCB, NPT identity map, self-hide, VMMCALL hypercalls 1–5 (presence/process/CR3/copy/protect-self), anti-detection module wired (`ad_init_vcpu` pre-VMXON, `ad_configure_vmcb` with MSRPM PA, exit dispatch for CPUID/MSR/XSETBV/INVD/VMMCALL, SVM-instruction exits → #UD).
+- **Intel VT-x** (`driver\hvi\hh2vi.sys`, SimpleVisor base): per-CPU VMCS/EPT, VMCS controls + MSR bitmap, CR4 shadow, VMCALL hypercall surface (same command IDs), anti-detection module wired into CPUID/MSR/XSETBV/INVD/CR-access/VMX-instruction exits, VMCALL routed to the hypercall dispatcher.
+- Anti-detection module (`driver\svm_anti_detect.*`, `driver\vmx_anti_detect.*`): CPUID hypervisor range/bit, EFER.SVME masking (VMCB keeps SVME=1), TSC/TSC_ADJUST emulation with delta semantics, DEBUGCTL validation + (VMX) debug-controls wiring, TSC_RATIO feature/range checks, VM_CR/HSAVE_PA validation, XSETBV SDM validation + host/guest XCR0 isolation, no per-exit TSC accumulation.
 
-### Registry Cleanup
-Runs after NPT spoof to cover usermode-visible traces:
-- MAC Address — registry + adapter disable/enable cycle
-- BIOS / SMBIOS — SystemManufacturer, ProductName, BIOSVersion, BIOSReleaseDate, BaseBoardManufacturer, BaseBoardProduct, SystemSerialNumber, BaseBoardSerialNumber, ChassisSerialNumber, SystemVersion, SystemFamily, SystemSKU
-- Disk Serials — IDE, SCSI, NVME enum + DEVICEMAP
-- Volume IDs / Machine GUID / BuildGUID / MountPoints2
-- Computer Name
-- Registry Traces — ProductId, InstallDate, SQMClient, HardwareConfig, UserAssist, BitBucket, Dhcpv6DUID, NetworkCards ServiceName, NIC InstallTimeStamp
-- SMBIOS UUID + ComputerHardwareId + HardwareConfig
-- GPU / VBIOS — PCI display adapter AOCID, HardwareInformation.BiosString in display class + Control\Video, NVIDIA/AMD/Intel shader cache cleanup
-- Monitor EDID — serial bytes, descriptor serial strings, checksum recompute, backup/restore
-- Forensic Traces — ShimCache (AppCompatCache), BAM/DAM entries, MUICache, Prefetch (.pf), Event Logs (Application, Security, System, Setup, PowerShell)
+### Registry spoof (usermode)
+- All values from the single session identity; repeated spoof is idempotent for disks/MACs; `ComputerHardwareId` derived from the UUID; `BIOSVersion` kept `REG_MULTI_SZ`; no licensing blobs touched; `HardwareConfig` / `MountDevices` / event logs / Amcache / USN / BAM / Prefetch untouched.
 
 ### Game Cleaners
-- General — prefetch, temp, recent, event logs, crash dumps
-- Driver traces — setupapi logs
-- Steam, Apex Legends, Call of Duty, Escape from Tarkov, Fortnite, PUBG, Roblox, Rob Run, Rainbow Six Siege, Rust
-- Rob Run cleaner covers: Kefir registry, Unity DeviceId, EAC EOS services, TPM EacQuoteKey, Sentry, Epic Online Services
-- Rust cleaner covers: Facepunch Studios registry, EAC services, Unity DeviceId
-- PUBG cleaner covers: BattlEye + Zakynthos (Krafton in-house AC) services and telemetry
-- COD cleaner covers: Ricochet kernel driver, Activision services, SecureAttestation data
-- EFT cleaner covers: BattlEye, BSG launcher telemetry, Battlestate Games registry + local data
+Targeted user-profile/cache cleanup only. Cleaners never stop or delete anticheat services/drivers, never wipe shared vendor trees or saves; shared Unity keys are untouched.
+- General — `%LOCALAPPDATA%\Temp` resolved via known folder (not env vars), Recent, CrashDumps, browser caches, RunMRU/TypedPaths
+- Steam — logs, htmlcache, appcache, local Steam cache (userdata kept)
+- Apex, COD, EFT, Fortnite, PUBG, Roblox, Rob Run, Rainbow Six Siege, Rust, FiveM
+- FiveM: FiveM/RedM process stop (incl. build-named GTAProcess), `data\cache`, `server-cache`, `server-cache-priv`, `nui-storage`, logs/crashes, `caches.xml`, CitizenFX user config (`fivem.cfg`, `gta5_settings.xml`). Keeps `game-storage`, `CitizenFX.ini`.
 
 ### Other
-- Live hardware info display (serials, MAC, volumes, machine GUID)
-- Full unspoof — removes NPT shadows + restores registry from backup
-- Driver status indicator in GUI (CONNECTED / NO DRIVER)
+- Live hardware info display (serials, MAC, machine GUID, board/BIOS)
+- Worker thread for cleaner/spoofer work with buttons disabled while busy; the Setup "Disable & Reboot" action still runs its few short commands on the render thread.
+- Hypervisor status indicator (CONNECTED (AMD SVM / Intel VT-x) / NO DRIVER)
 
 ## Game Compatibility
 
@@ -60,24 +53,25 @@ Runs after NPT spoof to cover usermode-visible traces:
 |------|-----------|--------|-------|
 | Apex Legends | EAC + Javelin | Supported | Fingerprints SMBIOS, disk, MAC, GPU, MachineGuid |
 | Fortnite | EAC | Supported | Fuzzy composite matching across all HW identifiers |
-| Rob Run | EAC EOS | Supported | TPM EacQuoteKey attestation — cleaned by Rob Run cleaner |
+| Rob Run | EAC EOS | Supported | Cleaner removes Rob Run user data only; AC services untouched |
 | Rust | EAC | Supported | Cross-references firmware with boot state, checks EDID/USB |
 | Escape from Tarkov | BattlEye + BSG | Supported | BSG planning TPM 2.0/HVCI requirement (not yet enforced) |
 | PUBG | BattlEye + Zakynthos | Supported | Dual AC — BattlEye kernel + Krafton in-house telemetry |
 | R6 Siege | BattlEye + ShieldGuard | Partial | HVCI required for **Legend Division only** — standard ranked works |
 | Call of Duty | Ricochet (kernel) | Partial | TPM 2.0 + Azure Attestation — failed = restricted playlists, not blocked |
 | Roblox | Hyperion (Byfron) | Partial | Usermode anti-tamper — may crash if VM environment detected |
+| FiveM / RedM | Adhesive (Cfx.re) | Partial | In-process AC — spoof + clean only, never inject/suspend/patch. Cleaner wipes FiveM caches only |
 
-> **Valorant is NOT supported.** Vanguard requires HVCI/VBS which prevents the Type-1 AMD SVM hypervisor from loading. This is a hardware-level incompatibility with no software workaround.
+> **Valorant is NOT supported.** Vanguard requires HVCI/VBS which prevents the Type-1 hypervisor from loading.
 
 > **TPM 2.0 Attestation:** Games using TPM attestation (COD Ricochet, EFT planned) check hardware-burned Endorsement Keys that cannot be spoofed from software. Failing attestation restricts matchmaking but does not block play entirely.
 
 ## Requirements
 
-- AMD CPU with SVM support
-- The hypervisor driver loaded before launching hh2spoofer
+- AMD CPU with SVM + NPT (`hh2hv.sys`) or Intel VT-x with EPT (`hh2vi.sys`)
+- The matching hypervisor driver loaded before launching hh2spoofer
 - Windows 10/11
-- Visual Studio 2022, CMake 3.16+, Git (for building)
+- Visual Studio 2022 + WDK (WindowsKernelModeDriver10.0), CMake 3.16+, Git
 
 ## Build
 
@@ -86,53 +80,53 @@ setup.bat
 mkdir build && cd build
 cmake .. -G "Visual Studio 17 2022" -A x64
 cmake --build . --config Release
+msbuild ..\..\driver\hv\hh2hv.vcxproj  /p:Configuration=Release /p:Platform=x64
+msbuild ..\..\driver\hvi\hh2vi.vcxproj /p:Configuration=NT      /p:Platform=x64
 ```
-
-Output: `build\Release\hh2spoofer.exe`
+- usermode: `build\Release\hh2spoofer.exe` (embedded manifest `requireAdministrator`, ImGui pinned `v1.91.8`)
+- AMD driver: `driver\hv\x64\Release\hh2hv.sys`
+- Intel driver: `driver\hvi\x64\NT\hh2vi.sys`
+- Drivers are built unsigned (`SignMode Off`); sign them or load with kdmapper/KDU.
 
 ## Usage
 
-1. Load the hypervisor driver
-2. Launch `hh2spoofer.exe` (auto-elevates to admin)
+1. Load the matching hypervisor driver
+2. Launch `hh2spoofer.exe`
 3. Status shows **CONNECTED** when the HV is detected
-4. Check the items you want to spoof
-5. Click **Spoof Selected**
-6. Use game cleaners as needed
-7. **Unspoof All** removes NPT shadows and restores registry
+4. Check the items you want to spoof, click **Spoof Selected**
+5. Use game cleaners as needed
+6. **Unspoof All** clears HV state and restores registry from the encrypted backup
 
 ## Project Structure
 
 ```
 hh2spoofer/
   CMakeLists.txt
-  setup.bat            # fetches Dear ImGui
-  src/
-    main.cpp           # DX11 window, render loop, UAC elevation
-    gui.h / gui.cpp    # ImGui interface, spoof orchestration
-    spoofer.h / .cpp   # Registry-level HWID spoofing
-    cleaner.h / .cpp   # Game trace cleaners
-    hvbridge.h         # Hypervisor communication (VMMCALL + XOR shellcode)
-    utils.h            # Random generators, registry helpers, backup system
-    app.manifest       # UAC requireAdministrator
-    resource.rc        # Version info
+  setup.bat
+  src/                     main / gui / spoofer / cleaner / hvbridge / utils
+  driver/
+    svm_anti_detect.*      AMD SVM anti-detection module (WDK)
+    vmx_anti_detect.*      Intel VT-x anti-detection module (WDK)
+    INTEGRATION.md         Wiring contract for both hypervisors
+    hv/                    AMD hypervisor driver (memhv base, hh2hv.sys)
+    hvi/                   Intel hypervisor driver (SimpleVisor base, hh2vi.sys)
+  docs/
+    AUDIT_REPORT.md        audit rounds + fix status
+    FIVEM_SPOOFER_PLAN.md
 ```
 
 ## Communication Protocol
 
-The GUI communicates with the hypervisor via VMMCALL instruction:
-- RCX = magic (`0xfeed3`)
-- RDX = command ID (100-107 for spoof operations)
-- R8 = pointer to packed data structure
-- R9 = caller's CR3 (for reading usermode buffers from host context)
-
-VMMCALL bytes are XOR-encoded at compile time and decoded into RX-only memory at runtime to avoid signature scanning.
+Hypercall (VMMCALL on AMD, VMCALL on Intel) from the usermode stub:
+- RCX = magic (`0xfeed3`), RDX = command, R8/R9 = args, result in RAX
+- 1 CheckPresence (returns `0xdead`), 2 GetProcess(pid), 3 GetDirectoryBase(eprocess), 4 CopyProcessMemory, 5 ProtectSelf
+- 100 SpoofSMBIOS, 101 SpoofDiskSerial, 102 SpoofMAC (queue a scan+shadow request, return Success), 106 UnspoofAll (removes all shadows), 103–105/107 physical helpers/status not implemented (`0xFFFF`)
 
 ## Notes
 
 - **Test on a VM before use on real hardware**
-- Requires administrator privileges (UAC auto-elevation on launch)
-- The hypervisor driver must be loaded separately before launching
-- Backup file saved next to exe for unspoof/restore
+- Requires administrator privileges (UAC elevation on launch)
+- Backup is DPAPI-encrypted (`%LOCALAPPDATA%\Microsoft\Windows\Caches\cache.bin`), cleared only on a fully successful unspoof
 
 ## License
 

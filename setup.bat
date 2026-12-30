@@ -2,8 +2,12 @@
 echo [hh2spoofer] Setting up dependencies...
 
 if not exist vendor\imgui (
-    echo Cloning Dear ImGui...
-    git clone --depth 1 https://github.com/ocornut/imgui.git vendor/imgui
+    echo Cloning Dear ImGui v1.91.8...
+    git clone --depth 1 --branch v1.91.8 https://github.com/ocornut/imgui.git vendor/imgui
+    if errorlevel 1 (
+        echo ERROR: git clone failed. Install Git and retry.
+        exit /b 1
+    )
 ) else (
     echo Dear ImGui already present.
 )

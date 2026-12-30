@@ -2,11 +2,9 @@
 #include <windows.h>
 #include <string>
 #include <vector>
-
 class Cleaner {
 public:
     bool CleanGeneral();
-    bool CleanDrivers();
     bool CleanSteam();
     bool CleanApex();
     bool CleanCOD();
@@ -17,9 +15,8 @@ public:
     bool CleanRobRun();
     bool CleanSiege();
     bool CleanRust();
-
+    bool CleanFiveM();
     std::vector<std::string>& GetLog() { return log_; }
-
 private:
     std::vector<std::string> log_;
     void Log(const std::string& msg);
