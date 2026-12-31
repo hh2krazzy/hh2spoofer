@@ -1,7 +1,7 @@
 #include <ntifs.h>
 #include "..\vmx_anti_detect.h"
 #include "hh2vi_ad.h"
-#define HH2_AD_MAX_PROCESSORS 64
+#define HH2_AD_MAX_PROCESSORS 256
 static AD_VMX_VCPU_STATE g_vmxState[HH2_AD_MAX_PROCESSORS];
 static void FromHh2(const HH2_REGS* in, VMX_GUEST_REGS* out)
 {
@@ -83,29 +83,22 @@ int Hh2AdVmxInstruction(UINT32 processorIndex, HH2_REGS* regs)
     HH2_AD_WRAP(processorIndex,
         ad_vmx_handle_vmx_instruction(&g_vmxState[processorIndex], &r_), regs);
 }
-static UINT64 Hh2LookupProcess(UINT64 ProcessId)
+UINT64 Hh2GuestCr3(VOID)
 {
-    PEPROCESS process = NULL;
-    if (!NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)ProcessId, &process)) || !process)
-        return 0;
-    return (UINT64)process;
-}
-static UINT64 Hh2DirectoryBase(UINT64 Process)
-{
-    if (Process < 0xFFFF000000000000ULL)
-        return 0;
-    return *(volatile UINT64*)(Process + 0x28);
+    size_t cr3 = 0;
+    __vmx_vmread(0x00006802UL, &cr3);
+    return (UINT64)cr3;
 }
 UINT64 Hh2VmCall(UINT64 magic, UINT64 command, UINT64 arg1, UINT64 arg2)
 {
+    UNREFERENCED_PARAMETER(arg1);
     UNREFERENCED_PARAMETER(arg2);
     if (magic != 0xfeed3ULL)
         return 0xFFFFULL;
     switch (command)
     {
     case 1:  return 0xdeadULL;
-    case 2:  return Hh2LookupProcess(arg1);
-    case 3:  return Hh2DirectoryBase(arg1);
+    case 3:  return Hh2GuestCr3() & ~0xFFFULL;
     case 5:  return 0;
     case 106: return 0;
     default: return 0xFFFFULL;

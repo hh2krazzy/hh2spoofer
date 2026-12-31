@@ -107,7 +107,6 @@ namespace HVBridge
 #pragma pack(pop)
     inline void* g_shellcode = nullptr;
     inline uint64_t g_currentCR3 = 0;
-    inline uint64_t g_currentEPROC = 0;
     inline CpuVendor g_vendor = VendorUnknown;
     inline std::mutex g_initMutex;
     inline bool EnsureShellcode()
@@ -162,16 +161,12 @@ namespace HVBridge
     inline void ResetCachedProcess()
     {
         g_currentCR3 = 0;
-        g_currentEPROC = 0;
     }
     inline uint64_t GetCallerCR3()
     {
         if (g_currentCR3 != 0) return g_currentCR3;
-        uint64_t eproc = CallVM(MAGIC, GetProcess, (uint64_t)GetCurrentProcessId());
-        if (eproc == 0 || eproc == CALL_FAILED || eproc == 0xFFFF) return 0;
-        uint64_t cr3 = CallVM(MAGIC, GetDirectoryBase, eproc);
+        uint64_t cr3 = CallVM(MAGIC, GetDirectoryBase, (uint64_t)GetCurrentProcessId());
         if (cr3 == 0 || cr3 == CALL_FAILED || cr3 == 0xFFFF) return 0;
-        g_currentEPROC = eproc;
         g_currentCR3 = cr3;
         return cr3;
     }

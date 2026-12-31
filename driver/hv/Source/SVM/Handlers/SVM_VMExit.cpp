@@ -31,9 +31,9 @@ EXTERN_C bool SVM::HandleExit(PVIRTUAL_PROCESSOR_DATA vpData, const PGUEST_REGIS
     guestContext.VpRegs = guestRegisters;
     guestContext.ExitVm = false;
     const ULONG processorIndex = static_cast<ULONG>(vpData->HostStackLayout.ProcessorIndex);
+    __svm_vmload(vpData->HostStackLayout.HostVmcbPa);
     AD::ExitEntry(processorIndex);
     Spoof::ProcessPendingAtExit(vpData);
-    __svm_vmload(vpData->HostStackLayout.HostVmcbPa);
     guestRegisters->Rax = vpData->GuestVmcb.StateSaveArea.Rax;
     vpData->HostStackLayout.TrapFrame.Rsp = vpData->GuestVmcb.StateSaveArea.Rsp;
     vpData->HostStackLayout.TrapFrame.Rip = vpData->GuestVmcb.ControlArea.NRip;

@@ -26,6 +26,7 @@
 #define VMX_CR0_READ_SHADOW             0x00006004
 #define VMX_CR4_READ_SHADOW             0x00006006
 #define VMX_EXIT_QUALIFICATION          0x00006400
+#define VMX_GUEST_CS_SELECTOR           0x00000802
 #define VMX_GUEST_RSP                   0x0000681C
 #define VMX_GUEST_RIP                   0x0000681E
 #define VMX_GUEST_RFLAGS                0x00006820
@@ -103,6 +104,7 @@ typedef struct _AD_VMX_VCPU_STATE {
     UINT64 host_xcr0;
     UINT64 guest_xcr0;
     UINT32 xcr0_guest_dirty;
+    UINT32 has_xsave;
     UINT64 guest_tsc_adjust;
     INT64  tsc_offset;
     UINT64 guest_tsc_aux;

@@ -17,11 +17,12 @@ namespace Spoof
         char ChassisSerial[64];
     };
     static Request g_Req;
-    struct PendingPage { UINT64 Gpa; PVOID ShadowVa; };
+    struct PendingPage { UINT64 Gpa; PVOID ShadowVa; LONG Gen; };
     static const ULONG kMaxPending = 256;
     static PendingPage g_Pending[kMaxPending];
     static volatile LONG g_PendingReserved = 0;
     static volatile LONG g_PendingCount = 0;
+    static volatile LONG g_Gen = 0;
     struct ShadowRec { volatile UINT64* Leaf; UINT64 Orig; };
     static const ULONG kMaxShadows = 1024;
     static ShadowRec g_Shadows[kMaxShadows];
@@ -30,7 +31,7 @@ namespace Spoof
     static const ULONG kMaxTables = 600;
     static TblRec g_Tables[kMaxTables];
     static volatile LONG g_TableCount = 0;
-    static const ULONG kMaxVps = 64;
+    static const ULONG kMaxVps = 256;
     static SVM::PVIRTUAL_PROCESSOR_DATA g_Vps[kMaxVps];
     static UINT32 g_DiskSpoofed = 0, g_MacSpoofed = 0, g_SmbiosSpoofed = 0;
     static PVOID VaFromPa(UINT64 pa)
@@ -150,19 +151,23 @@ namespace Spoof
     static volatile LONG g_ShadowGpaCount = 0;
     static bool AlreadyShadowed(UINT64 gpa)
     {
-        const LONG n = g_ShadowGpaCount;
+        LONG n = g_ShadowGpaCount;
+        if (n > (LONG)kMaxShadowGpas) n = (LONG)kMaxShadowGpas;
         for (LONG i = 0; i < n; i++) if (g_ShadowGpa[i] == gpa) return true;
         return false;
     }
-    static void EnqueueShadow(UINT64 gpa, PVOID shadowVa)
+    static bool EnqueueShadow(UINT64 gpa, PVOID shadowVa, LONG gen)
     {
         const LONG s = _InterlockedIncrement(&g_PendingReserved) - 1;
-        if (s >= (LONG)kMaxPending) { _InterlockedDecrement(&g_PendingReserved); return; }
+        if (s >= (LONG)kMaxPending) { _InterlockedDecrement(&g_PendingReserved); return false; }
+        if (gen != g_Gen) { _InterlockedDecrement(&g_PendingReserved); return false; }
         g_Pending[s].Gpa = gpa;
         g_Pending[s].ShadowVa = shadowVa;
+        g_Pending[s].Gen = gen;
         _InterlockedIncrement(&g_PendingCount);
         const LONG g = _InterlockedIncrement(&g_ShadowGpaCount) - 1;
         if (g < (LONG)kMaxShadowGpas) g_ShadowGpa[g] = gpa;
+        return true;
     }
     static PUINT8 FindBytes(PUINT8 buf, ULONG len, const UINT8* pat, ULONG patLen)
     {
@@ -172,7 +177,7 @@ namespace Spoof
                 return buf + i;
         return nullptr;
     }
-    static void ScanReplace(const UINT8* oldPat, ULONG oldLen, const UINT8* newPat, ULONG newLen)
+    static void ScanReplace(const UINT8* oldPat, ULONG oldLen, const UINT8* newPat, ULONG newLen, LONG gen)
     {
         if (oldLen == 0 || oldLen != newLen) return;
         PHYSICAL_MEMORY_RANGE* ranges = MmGetPhysicalMemoryRanges();
@@ -206,7 +211,12 @@ namespace Spoof
                             i += oldLen; replaced++;
                         } else i++;
                     }
-                    if (replaced) EnqueueShadow(gpa, shadow);
+                    if (replaced) {
+                        if (!EnqueueShadow(gpa, shadow, gen))
+                            MmFreeContiguousMemory(shadow);
+                    } else {
+                        MmFreeContiguousMemory(shadow);
+                    }
                 }
                 MmUnmapIoSpace(map, size);
                 pa += size;
@@ -291,7 +301,7 @@ namespace Spoof
         RtlCopyMemory(blob, out, outLen);
         return true;
     }
-    static void ScanSmbios(const Request& q)
+    static void ScanSmbios(const Request& q, LONG gen)
     {
         PHYSICAL_MEMORY_RANGE* ranges = MmGetPhysicalMemoryRanges();
         if (!ranges) return;
@@ -323,8 +333,12 @@ namespace Spoof
                         PUINT8 dst = (PUINT8)shadow;
                         RtlCopyMemory(dst, page, 0x1000);
                         if (PatchSmbiosBlob(dst + o, len, q)) {
-                            EnqueueShadow(gpa, shadow);
-                            g_SmbiosSpoofed++;
+                            if (EnqueueShadow(gpa, shadow, gen))
+                                g_SmbiosSpoofed++;
+                            else
+                                MmFreeContiguousMemory(shadow);
+                        } else {
+                            MmFreeContiguousMemory(shadow);
                         }
                         break;
                     }
@@ -344,18 +358,19 @@ namespace Spoof
             KeDelayExecutionThread(KernelMode, FALSE, &iv);
             if (InterlockedCompareExchange(&g_Req.State, 2, 1) != 1) continue;
             Request q = g_Req;
+            const LONG gen = g_Gen;
             switch (q.Op)
             {
             case OpDisk:
-                ScanReplace(q.A, q.LenA, q.B, q.LenB);
+                ScanReplace(q.A, q.LenA, q.B, q.LenB, gen);
                 g_DiskSpoofed++;
                 break;
             case OpMac:
-                ScanReplace(q.A, q.LenA, q.B, q.LenB);
+                ScanReplace(q.A, q.LenA, q.B, q.LenB, gen);
                 g_MacSpoofed++;
                 break;
             case OpSmbios:
-                ScanSmbios(q);
+                ScanSmbios(q, gen);
                 break;
             default: break;
             }
@@ -379,15 +394,17 @@ namespace Spoof
     {
         if (g_PendingCount <= 0) return;
         SVM::PSHARED_VIRTUAL_PROCESSOR_DATA shared = vp->HostStackLayout.SharedVpData;
+        const LONG gen = g_Gen;
         for (;;)
         {
             const LONG idx = (LONG)_InterlockedDecrement(&g_PendingCount);
             if (idx < 0) { _InterlockedIncrement(&g_PendingCount); break; }
+            if (idx >= (LONG)kMaxPending) continue;
             PendingPage p = g_Pending[idx];
-            if (p.ShadowVa) {
-                const UINT64 shadowPa = MmGetPhysicalAddress(p.ShadowVa).QuadPart;
-                InstallShadow(shared, p.Gpa, shadowPa);
-            }
+            if (!p.ShadowVa) continue;
+            if (p.Gen != gen) continue;
+            const UINT64 shadowPa = MmGetPhysicalAddress(p.ShadowVa).QuadPart;
+            InstallShadow(shared, p.Gpa, shadowPa);
         }
         for (ULONG i = 0; i < kMaxVps; i++)
             if (g_Vps[i]) g_Vps[i]->GuestVmcb.ControlArea.TlbControl = 1;
@@ -395,19 +412,33 @@ namespace Spoof
     UINT64 HandleVmCall(SVM::PVIRTUAL_PROCESSOR_DATA vp, UINT64 command, UINT64 arg1, UINT64 arg2)
     {
         const UINT32 pageIdx = (UINT32)vp->HostStackLayout.ProcessorIndex;
-        if (g_Req.State != 0) return 0xFFFFULL;
+        if (InterlockedCompareExchange(&g_Req.State, 3, 0) != 0) return 0xFFFFULL;
+        if (arg2 == 0 || (arg2 & 0xFFFULL) != 0 || arg2 >= (1ULL << 48))
+        {
+            InterlockedExchange(&g_Req.State, 0);
+            return 0xFFFFULL;
+        }
         if (command == 100)
         {
             Request q; RtlZeroMemory(&q, sizeof(q));
             q.Op = OpSmbios;
             UINT8 raw[64 + 16 + 64 + 64 + 64 + 64];
-            if (!GuestRead(pageIdx, arg2, arg1, raw, sizeof(raw))) return 0xFFFFULL;
+            if (!GuestRead(pageIdx, arg2, arg1, raw, sizeof(raw)))
+            {
+                InterlockedExchange(&g_Req.State, 0);
+                return 0xFFFFULL;
+            }
             RtlCopyMemory(q.Serial, raw, 64);
             RtlCopyMemory(q.Uuid, raw + 64, 16);
             RtlCopyMemory(q.Mfg, raw + 80, 64);
             RtlCopyMemory(q.Product, raw + 144, 64);
             RtlCopyMemory(q.BoardSerial, raw + 208, 64);
             RtlCopyMemory(q.ChassisSerial, raw + 272, 64);
+            q.Serial[63] = 0;
+            q.Mfg[63] = 0;
+            q.Product[63] = 0;
+            q.BoardSerial[63] = 0;
+            q.ChassisSerial[63] = 0;
             g_Req = q;
             InterlockedExchange(&g_Req.State, 1);
             return 0;
@@ -416,14 +447,26 @@ namespace Spoof
         {
             Request q; RtlZeroMemory(&q, sizeof(q));
             UINT8 raw[264];
-            if (!GuestRead(pageIdx, arg2, arg1, raw, sizeof(raw))) return 0xFFFFULL;
+            RtlZeroMemory(raw, sizeof(raw));
+            const UINT32 rawLen = (command == 101) ? 260 : 16;
+            if (!GuestRead(pageIdx, arg2, arg1, raw, rawLen))
+            {
+                InterlockedExchange(&g_Req.State, 0);
+                return 0xFFFFULL;
+            }
             if (command == 101) {
                 q.Op = OpDisk;
                 RtlCopyMemory(q.A, raw, 128);
                 RtlCopyMemory(q.B, raw + 128, 128);
+                q.A[127] = 0;
+                q.B[127] = 0;
                 q.LenA = (UINT32)strlen((const char*)q.A);
                 q.LenB = (UINT32)strlen((const char*)q.B);
-                if (q.LenA == 0 || q.LenA != q.LenB) return 0xFFFFULL;
+                if (q.LenA == 0 || q.LenA != q.LenB)
+                {
+                    InterlockedExchange(&g_Req.State, 0);
+                    return 0xFFFFULL;
+                }
             } else {
                 q.Op = OpMac;
                 RtlCopyMemory(q.A, raw, 6);
@@ -434,11 +477,14 @@ namespace Spoof
             InterlockedExchange(&g_Req.State, 1);
             return 0;
         }
+        InterlockedExchange(&g_Req.State, 0);
         return 0xFFFFULL;
     }
     UINT64 UnspoofAllAtRoot(SVM::PVIRTUAL_PROCESSOR_DATA vp)
     {
         (void)vp;
+        _InterlockedIncrement(&g_Gen);
+        InterlockedExchange(&g_Req.State, 0);
         const LONG n = g_ShadowCount;
         for (LONG i = n - 1; i >= 0; i--)
             if (g_Shadows[i].Leaf) {

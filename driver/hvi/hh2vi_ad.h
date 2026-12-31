@@ -30,3 +30,4 @@ int Hh2AdInvd(UINT32 processorIndex, HH2_REGS* regs);
 int Hh2AdCrAccess(UINT32 processorIndex, HH2_REGS* regs);
 int Hh2AdVmxInstruction(UINT32 processorIndex, HH2_REGS* regs);
 UINT64 Hh2VmCall(UINT64 magic, UINT64 command, UINT64 arg1, UINT64 arg2);
+UINT64 Hh2GuestCr3(VOID);

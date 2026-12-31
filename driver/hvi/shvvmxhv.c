@@ -1,6 +1,15 @@
 #include "shv.h"
 #include "hh2vi_ad.h"
 #include "hh2vi_spoof.h"
+DECLSPEC_NORETURN
+VOID
+KeBugCheckEx (
+    _In_ UINT32 BugCheckCode,
+    _In_ uintptr_t BugCheckParameter1,
+    _In_ uintptr_t BugCheckParameter2,
+    _In_ uintptr_t BugCheckParameter3,
+    _In_ uintptr_t BugCheckParameter4
+    );
 static
 VOID
 ShvLoadHh2Regs (
@@ -29,14 +38,6 @@ ShvStoreHh2Regs (
     Context->R11 = Regs->R11; Context->R12 = Regs->R12; Context->R13 = Regs->R13;
     Context->R14 = Regs->R14; Context->R15 = Regs->R15;
 }
-DECLSPEC_NORETURN
-VOID
-ShvVmxResume (
-    VOID
-    )
-{
-    __vmx_vmresume();
-}
 uintptr_t
 FORCEINLINE
 ShvVmxRead (
@@ -46,6 +47,20 @@ ShvVmxRead (
     size_t FieldData;
     __vmx_vmread(VmcsFieldId, &FieldData);
     return FieldData;
+}
+DECLSPEC_NORETURN
+VOID
+ShvVmxResume (
+    VOID
+    )
+{
+    if (__vmx_vmresume() != 0)
+    {
+        const UINT32 errorCode = (UINT32)ShvVmxRead(VM_INSTRUCTION_ERROR);
+        ShvOsDebugPrint("SHV: VMRESUME failed (VM-instruction error 0x%X)\n", errorCode);
+        KeBugCheckEx(0x564D5253u, errorCode, 0, 0, 0);
+    }
+    for (;;) { }
 }
 INT32
 ShvVmxLaunch (
@@ -125,6 +140,7 @@ ShvVmxHandleExit (
             (VpState->VpRegs->Rcx == 0x42424242) &&
             ((ShvVmxRead(GUEST_CS_SELECTOR) & RPL_MASK) == DPL_SYSTEM))
         {
+            VpState->GuestRip += ShvVmxRead(VM_EXIT_INSTRUCTION_LEN);
             VpState->ExitVm = TRUE;
             return;
         }
@@ -170,16 +186,17 @@ ShvVmxHandleExit (
         }
         break;
     case EXIT_REASON_VMCALL: {
+        const UINT64 magic = VpState->VpRegs->Rcx;
         UINT64 cmd = VpState->VpRegs->Rdx;
-        if (cmd == 100 || cmd == 101 || cmd == 102)
+        if (magic != 0xfeed3ULL) {
+            VpState->VpRegs->Rax = 0xFFFFULL;
+        } else if (cmd == 100 || cmd == 101 || cmd == 102) {
             VpState->VpRegs->Rax = Hh2SpoofVmCall(cmd, VpState->VpRegs->R8, VpState->VpRegs->R9);
-        else if (cmd == 106)
+        } else if (cmd == 106) {
             VpState->VpRegs->Rax = Hh2SpoofUnspoof();
-        else
-            VpState->VpRegs->Rax = Hh2VmCall(VpState->VpRegs->Rcx,
-                                             VpState->VpRegs->Rdx,
-                                             VpState->VpRegs->R8,
-                                             VpState->VpRegs->R9);
+        } else {
+            VpState->VpRegs->Rax = Hh2VmCall(magic, cmd, VpState->VpRegs->R8, VpState->VpRegs->R9);
+        }
         break;
     }
     case EXIT_REASON_VMCLEAR:

@@ -1,5 +1,6 @@
 #include <ntifs.h>
 #include "../hh2vi_spoof.h"
+#include "../hh2vi_ad.h"
 NTKERNELAPI
 PHYSICAL_MEMORY_RANGE *
 MmGetPhysicalMemoryRanges (
@@ -20,15 +21,16 @@ typedef struct _HH2_REQUEST
     char ChassisSerial[64];
 } HH2_REQUEST;
 static HH2_REQUEST g_Req;
-typedef struct _HH2_PAGE { UINT64 Gpa; PVOID ShadowVa; } HH2_PAGE;
+typedef struct _HH2_PAGE { UINT64 Gpa; PVOID ShadowVa; LONG Gen; } HH2_PAGE;
 #define HH2_MAX_PENDING 256
 static HH2_PAGE g_Pending[HH2_MAX_PENDING];
 static volatile LONG g_PendingReserved;
 static volatile LONG g_PendingCount;
+static volatile LONG g_Generation;
 #define HH2_MAX_SHADOW_GPA 512
 static UINT64 g_ShadowGpa[HH2_MAX_SHADOW_GPA];
 static volatile LONG g_ShadowGpaCount;
-#define HH2_MAX_VPS 64
+#define HH2_MAX_VPS 256
 static void* g_Vps[HH2_MAX_VPS];
 static volatile LONG g_VpCount;
 static UINT32 g_DiskSpoofed, g_MacSpoofed, g_SmbiosSpoofed;
@@ -40,6 +42,7 @@ void Hh2SpoofRegisterVp(UINT32 cpu, void* vp)
 static BOOLEAN AlreadyShadowed(UINT64 gpa)
 {
     LONG i, n = g_ShadowGpaCount;
+    if (n > HH2_MAX_SHADOW_GPA) n = HH2_MAX_SHADOW_GPA;
     for (i = 0; i < n; i++) if (g_ShadowGpa[i] == gpa) return TRUE;
     return FALSE;
 }
@@ -49,16 +52,19 @@ static PVOID AllocateShadowPage(VOID)
     hi.QuadPart = MAXULONG64;
     return MmAllocateContiguousMemory(PAGE_SIZE, hi);
 }
-static VOID EnqueueShadow(UINT64 gpa, PVOID shadowVa)
+static BOOLEAN EnqueueShadow(UINT64 gpa, PVOID shadowVa, LONG gen)
 {
     LONG s = _InterlockedIncrement(&g_PendingReserved) - 1;
     LONG g;
-    if (s >= HH2_MAX_PENDING) { _InterlockedDecrement(&g_PendingReserved); return; }
+    if (s >= HH2_MAX_PENDING) { _InterlockedDecrement(&g_PendingReserved); return FALSE; }
+    if (gen != g_Generation) { _InterlockedDecrement(&g_PendingReserved); return FALSE; }
     g_Pending[s].Gpa = gpa;
     g_Pending[s].ShadowVa = shadowVa;
+    g_Pending[s].Gen = gen;
     _InterlockedIncrement(&g_PendingCount);
     g = _InterlockedIncrement(&g_ShadowGpaCount) - 1;
     if (g < HH2_MAX_SHADOW_GPA) g_ShadowGpa[g] = gpa;
+    return TRUE;
 }
 static PUCHAR FindBytes(PUCHAR buf, ULONG len, const UCHAR* pat, ULONG patLen)
 {
@@ -69,7 +75,7 @@ static PUCHAR FindBytes(PUCHAR buf, ULONG len, const UCHAR* pat, ULONG patLen)
             return buf + i;
     return NULL;
 }
-static VOID ScanReplace(const UCHAR* oldPat, ULONG oldLen, const UCHAR* newPat, ULONG newLen)
+static VOID ScanReplace(const UCHAR* oldPat, ULONG oldLen, const UCHAR* newPat, ULONG newLen, LONG gen)
 {
     PHYSICAL_MEMORY_RANGE* ranges;
     PHYSICAL_MEMORY_RANGE* r;
@@ -107,7 +113,12 @@ static VOID ScanReplace(const UCHAR* oldPat, ULONG oldLen, const UCHAR* newPat, 
                         i += oldLen; replaced++;
                     } else i++;
                 }
-                if (replaced) EnqueueShadow(gpa, shadow);
+                if (replaced) {
+                    if (!EnqueueShadow(gpa, shadow, gen))
+                        MmFreeContiguousMemory(shadow);
+                } else {
+                    MmFreeContiguousMemory(shadow);
+                }
             }
             MmUnmapIoSpace(map, size);
             pa += size;
@@ -205,7 +216,7 @@ static BOOLEAN PatchSmbiosBlob(PUCHAR blob, UINT32 blobLen, const HH2_REQUEST* q
     RtlCopyMemory(blob, out, outLen);
     return TRUE;
 }
-static VOID ScanSmbios(const HH2_REQUEST* q)
+static VOID ScanSmbios(const HH2_REQUEST* q, LONG gen)
 {
     PHYSICAL_MEMORY_RANGE* ranges = MmGetPhysicalMemoryRanges();
     PHYSICAL_MEMORY_RANGE* r;
@@ -240,8 +251,12 @@ static VOID ScanSmbios(const HH2_REQUEST* q)
                     if (!shadow) break;
                     RtlCopyMemory(shadow, page, 0x1000);
                     if (PatchSmbiosBlob(shadow + o, len, q)) {
-                        EnqueueShadow(gpa, shadow);
-                        g_SmbiosSpoofed++;
+                        if (EnqueueShadow(gpa, shadow, gen))
+                            g_SmbiosSpoofed++;
+                        else
+                            MmFreeContiguousMemory(shadow);
+                    } else {
+                        MmFreeContiguousMemory(shadow);
                     }
                     break;
                 }
@@ -260,19 +275,22 @@ static VOID WorkerThread(PVOID Context)
     for (;;) {
         KeDelayExecutionThread(KernelMode, FALSE, &iv);
         if (InterlockedCompareExchange(&g_Req.State, 2, 1) != 1) continue;
-        switch (g_Req.Op) {
-        case 101:
-            ScanReplace(g_Req.A, g_Req.LenA, g_Req.B, g_Req.LenB);
-            g_DiskSpoofed++;
-            break;
-        case 102:
-            ScanReplace(g_Req.A, g_Req.LenA, g_Req.B, g_Req.LenB);
-            g_MacSpoofed++;
-            break;
-        case 100:
-            ScanSmbios(&g_Req);
-            break;
-        default: break;
+        {
+            LONG gen = g_Generation;
+            switch (g_Req.Op) {
+            case 101:
+                ScanReplace(g_Req.A, g_Req.LenA, g_Req.B, g_Req.LenB, gen);
+                g_DiskSpoofed++;
+                break;
+            case 102:
+                ScanReplace(g_Req.A, g_Req.LenA, g_Req.B, g_Req.LenB, gen);
+                g_MacSpoofed++;
+                break;
+            case 100:
+                ScanSmbios(&g_Req, gen);
+                break;
+            default: break;
+            }
         }
         InterlockedExchange(&g_Req.State, 0);
     }
@@ -287,56 +305,101 @@ int Hh2SpoofInit(void)
     if (NT_SUCCESS(st) && h) ZwClose(h);
     return NT_SUCCESS(st) ? 1 : 0;
 }
+#define HH2_CR4_SMAP (1ULL << 21)
+static BOOLEAN Hh2ReadUser(PVOID Dst, PVOID Src, SIZE_T Size)
+{
+    UINT64 cr4 = __readcr4();
+    BOOLEAN ok = FALSE;
+    __writecr4(cr4 & ~HH2_CR4_SMAP);
+    __try {
+        ProbeForRead(Src, Size, 1);
+        RtlCopyMemory(Dst, Src, Size);
+        ok = TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = FALSE;
+    }
+    __writecr4(cr4);
+    return ok;
+}
 UINT64 Hh2SpoofVmCall(UINT64 command, UINT64 arg1, UINT64 arg2)
 {
     UINT64 savedCr3;
-    if (g_Req.State != 0) return 0xFFFFULL;
-    if (arg1 < 0x10000 || arg1 > 0x7FFFFFFFFFFFULL) return 0xFFFFULL;
-    if (!(arg2 & ~0xFFFULL)) return 0xFFFFULL;
-    RtlZeroMemory(&g_Req, sizeof(g_Req));
+    UINT64 guestCr3;
+    UINT8 raw[336];
+    BOOLEAN ok;
+    UNREFERENCED_PARAMETER(arg2);
+    if (InterlockedCompareExchange(&g_Req.State, 3, 0) != 0) return 0xFFFFULL;
+    if (command != 100 && command != 101 && command != 102) {
+        InterlockedExchange(&g_Req.State, 0);
+        return 0xFFFFULL;
+    }
+    if (arg1 < 0x10000 || arg1 > 0x7FFFFFFFFFFFULL) {
+        InterlockedExchange(&g_Req.State, 0);
+        return 0xFFFFULL;
+    }
+    guestCr3 = Hh2GuestCr3() & ~0xFFFULL;
+    if (guestCr3 == 0 || guestCr3 >= (1ULL << 48)) {
+        InterlockedExchange(&g_Req.State, 0);
+        return 0xFFFFULL;
+    }
+    RtlZeroMemory(raw, sizeof(raw));
     savedCr3 = __readcr3();
-    __writecr3(arg2 & ~0xFFFULL);
+    __writecr3(guestCr3);
+    if (command == 100)
+        ok = Hh2ReadUser(raw, (PVOID)arg1, 336);
+    else if (command == 101)
+        ok = Hh2ReadUser(raw, (PVOID)arg1, 260);
+    else
+        ok = Hh2ReadUser(raw, (PVOID)arg1, 16);
+    __writecr3(savedCr3);
+    if (!ok) {
+        InterlockedExchange(&g_Req.State, 0);
+        return 0xFFFFULL;
+    }
+    RtlZeroMemory(&g_Req, sizeof(g_Req));
     if (command == 100) {
-        UINT8 raw[64 + 16 + 64 + 64 + 64 + 64];
-        RtlCopyMemory(raw, (const void*)arg1, sizeof(raw));
         RtlCopyMemory(g_Req.Serial, raw, 64);
         RtlCopyMemory(g_Req.Uuid, raw + 64, 16);
         RtlCopyMemory(g_Req.Mfg, raw + 80, 64);
         RtlCopyMemory(g_Req.Product, raw + 144, 64);
         RtlCopyMemory(g_Req.BoardSerial, raw + 208, 64);
         RtlCopyMemory(g_Req.ChassisSerial, raw + 272, 64);
+        g_Req.Serial[63] = 0;
+        g_Req.Mfg[63] = 0;
+        g_Req.Product[63] = 0;
+        g_Req.BoardSerial[63] = 0;
+        g_Req.ChassisSerial[63] = 0;
         g_Req.Op = 100;
-    } else if (command == 101 || command == 102) {
-        UINT8 raw[264];
-        RtlCopyMemory(raw, (const void*)arg1, sizeof(raw));
-        if (command == 101) {
-            RtlCopyMemory(g_Req.A, raw, 128);
-            RtlCopyMemory(g_Req.B, raw + 128, 128);
-            g_Req.LenA = (UINT32)strlen((const char*)g_Req.A);
-            g_Req.LenB = (UINT32)strlen((const char*)g_Req.B);
-            g_Req.Op = 101;
-        } else {
-            RtlCopyMemory(g_Req.A, raw, 6);
-            RtlCopyMemory(g_Req.B, raw + 6, 6);
-            g_Req.LenA = g_Req.LenB = 6;
-            g_Req.Op = 102;
+    } else if (command == 101) {
+        RtlCopyMemory(g_Req.A, raw, 128);
+        RtlCopyMemory(g_Req.B, raw + 128, 128);
+        g_Req.A[127] = 0;
+        g_Req.B[127] = 0;
+        g_Req.LenA = (UINT32)strlen((const char*)g_Req.A);
+        g_Req.LenB = (UINT32)strlen((const char*)g_Req.B);
+        if (g_Req.LenA == 0 || g_Req.LenA != g_Req.LenB) {
+            InterlockedExchange(&g_Req.State, 0);
+            return 0xFFFFULL;
         }
+        g_Req.Op = 101;
     } else {
-        __writecr3(savedCr3);
-        return 0xFFFFULL;
+        RtlCopyMemory(g_Req.A, raw, 6);
+        RtlCopyMemory(g_Req.B, raw + 6, 6);
+        g_Req.LenA = g_Req.LenB = 6;
+        g_Req.Op = 102;
     }
-    __writecr3(savedCr3);
-    if (g_Req.Op == 101 && (g_Req.LenA == 0 || g_Req.LenA != g_Req.LenB)) return 0xFFFFULL;
     InterlockedExchange(&g_Req.State, 1);
     return 0;
 }
 UINT64 Hh2SpoofUnspoof(void)
 {
-    Hh2EptReset();
-    Hh2EptFlush();
+    InterlockedIncrement(&g_Generation);
+    InterlockedExchange(&g_Req.State, 0);
     InterlockedExchange(&g_PendingCount, 0);
     InterlockedExchange(&g_PendingReserved, 0);
     InterlockedExchange(&g_ShadowGpaCount, 0);
+    Hh2EptReset();
+    Hh2EptFlush();
     g_DiskSpoofed = g_MacSpoofed = g_SmbiosSpoofed = 0;
     return 0;
 }
@@ -344,19 +407,24 @@ void Hh2SpoofProcessPendingRoot(void)
 {
     LONG idx;
     LONG c;
+    LONG gen;
     if (g_PendingCount <= 0) return;
+    if (!Hh2EptTryLock()) return;
+    gen = g_Generation;
     for (;;) {
         idx = (LONG)_InterlockedDecrement(&g_PendingCount);
         if (idx < 0) { _InterlockedIncrement(&g_PendingCount); break; }
+        if (idx >= HH2_MAX_PENDING) continue;
         {
             HH2_PAGE p = g_Pending[idx];
             UINT64 shadowPa;
-            c = 0;
             if (!p.ShadowVa) continue;
+            if (p.Gen != gen) continue;
             shadowPa = MmGetPhysicalAddress(p.ShadowVa).QuadPart;
             for (c = 0; c < HH2_MAX_VPS; c++)
                 if (g_Vps[c]) Hh2EptInstall(g_Vps[c], p.Gpa, shadowPa);
         }
     }
     Hh2EptFlush();
+    Hh2EptUnlock();
 }

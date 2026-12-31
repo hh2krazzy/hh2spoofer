@@ -27,6 +27,9 @@ ShvCaptureSpecialRegisters (
     SpecialRegisters->Cr4 = __readcr4();
     SpecialRegisters->DebugControl = __readmsr(MSR_DEBUG_CTL);
     SpecialRegisters->MsrGsBase = __readmsr(MSR_GS_BASE);
+    SpecialRegisters->SysenterCs = __readmsr(0x174);
+    SpecialRegisters->SysenterEsp = __readmsr(0x175);
+    SpecialRegisters->SysenterEip = __readmsr(0x176);
     SpecialRegisters->KernelDr7 = __readdr(7);
     _sgdt(&SpecialRegisters->Gdtr.Limit);
     __sidt(&SpecialRegisters->Idtr.Limit);
@@ -77,9 +80,12 @@ ShvVpUnloadCallback (
     __cpuidex(cpuInfo, 0x41414141, 0x42424242);
     if (cpuInfo[2] == 0x43434343)
     {
-        __analysis_assume((cpuInfo[0] != 0) && (cpuInfo[1] != 0));
-        vpData = (PSHV_VP_DATA)((UINT64)cpuInfo[0] << 32 | (UINT32)cpuInfo[1]);
-        ShvOsFreeContiguousAlignedMemory(vpData, sizeof(*vpData));
+        vpData = (PSHV_VP_DATA)((UINT64)(UINT32)cpuInfo[0] << 32 | (UINT32)cpuInfo[1]);
+        if (((uintptr_t)vpData >= 0xFFFF800000000000ULL) &&
+            (((uintptr_t)vpData & (PAGE_SIZE - 1)) == 0))
+        {
+            ShvOsFreeContiguousAlignedMemory(vpData, sizeof(*vpData));
+        }
     }
 }
 PSHV_VP_DATA
@@ -123,7 +129,6 @@ ShvVpLoadCallback (
         goto Failure;
     }
     vpData->SystemDirectoryTableBase = Context->Cr3;
-    Hh2SpoofRegisterVp((UINT32)ShvOsGetCurrentProcessorNumber(), vpData);
     status = ShvVpInitialize(vpData);
     if (status != SHV_STATUS_SUCCESS)
     {
@@ -134,6 +139,7 @@ ShvVpLoadCallback (
         status = SHV_STATUS_NOT_PRESENT;
         goto Failure;
     }
+    Hh2SpoofRegisterVp((UINT32)ShvOsGetCurrentProcessorNumber(), vpData);
     _InterlockedIncrement((volatile long*)&Context->InitCount);
     return;
 Failure:

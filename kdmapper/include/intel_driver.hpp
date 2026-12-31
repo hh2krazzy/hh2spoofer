@@ -9,6 +9,8 @@ namespace intel_driver
 	constexpr ULONG32 ioctl1 = 0x80862007;
 	extern HANDLE hDevice;
 	extern ULONG64 ntoskrnlAddr;
+	inline bool g_EntryRan = false;
+	inline bool g_HookRestoreFailed = false;
 	bool ClearPiDDBCacheTable();
 	bool ExAcquireResourceExclusiveLite(PVOID Resource, BOOLEAN wait);
 	bool ExReleaseResourceLite(PVOID Resource);
@@ -85,6 +87,7 @@ namespace intel_driver
 		}
 		if (!WriteToReadOnlyMemory(kernel_NtAddAtom, &kernel_injected_jmp, sizeof(kernel_injected_jmp)))
 			return false;
+		g_EntryRan = true;
 		if constexpr (!call_void) {
 			using FunctionFn = T(__stdcall*)(A...);
 			const auto Function = reinterpret_cast<FunctionFn>(NtAddAtom);
@@ -95,6 +98,16 @@ namespace intel_driver
 			const auto Function = reinterpret_cast<FunctionFn>(NtAddAtom);
 			Function(arguments...);
 		}
-		return WriteToReadOnlyMemory(kernel_NtAddAtom, original_kernel_function, sizeof(kernel_injected_jmp));
+		{
+			uint8_t after[sizeof(kernel_injected_jmp)];
+			for (int attempt = 0; attempt < 16; attempt++) {
+				WriteToReadOnlyMemory(kernel_NtAddAtom, original_kernel_function, sizeof(kernel_injected_jmp));
+				if (ReadMemory(kernel_NtAddAtom, after, sizeof(after)) &&
+					memcmp(after, original_kernel_function, sizeof(after)) == 0)
+					return true;
+			}
+		}
+		g_HookRestoreFailed = true;
+		return false;
 	}
 }

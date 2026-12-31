@@ -263,7 +263,8 @@ void GUI::RenderSetup() {
     if (!hv_connected_)
     {
         ImGui::Spacing();
-        if (busy_.load()) ImGui::BeginDisabled();
+        const bool was_busy = busy_.load();
+        if (was_busy) ImGui::BeginDisabled();
         if (ImGui::Button("Load Driver (kdmapper)", {190, 30})) {
             RunAsync([this]() {
                 std::string msg;
@@ -274,7 +275,7 @@ void GUI::RenderSetup() {
                 if (hv_connected_) HVBridge::ResetCachedProcess();
             });
         }
-        if (busy_.load()) ImGui::EndDisabled();
+        if (was_busy) ImGui::EndDisabled();
     }
 
     if (secboot != 0) {

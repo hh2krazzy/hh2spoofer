@@ -4,7 +4,7 @@ extern "C" {
 }
 namespace AD
 {
-    static const ULONG kMaxProcessors = 64;
+    static const ULONG kMaxProcessors = 256;
     static AD_VCPU_STATE g_state[kMaxProcessors];
     static void CopyToAd(const SVM::PGUEST_REGISTERS in, GUEST_REGS* out)
     {

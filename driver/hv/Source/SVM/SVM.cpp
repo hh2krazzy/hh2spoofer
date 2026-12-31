@@ -12,11 +12,13 @@ NTSTATUS SVM::CheckSupport()
     __cpuid(registers, CPUID_PROCESSOR_AND_PROCESSOR_FEATURE_IDENTIFIERS_EX);
     if (!(registers[2] & CPUID_FN8000_0001_ECX_SVM))
         return STATUS_HV_CPUID_FEATURE_VALIDATION_ERROR;
+    if (!(registers[3] & (1 << 26)))   /* CPUID.8000_0001:EDX[26] - 1 GiB NPT pages */
+        return STATUS_HV_CPUID_FEATURE_VALIDATION_ERROR;
     __cpuid(registers, CPUID_SVM_FEATURES);
     if (!(registers[3] & CPUID_FN8000_000A_EDX_NP))
         return STATUS_HV_CPUID_FEATURE_VALIDATION_ERROR;
     const ULONG64 vmcr = __readmsr(SVM_MSR_VM_CR);
-    if (vmcr & SVM_VM_CR_SVMDIS)
+    if (vmcr & (SVM_VM_CR_SVMDIS | SVM_VM_CR_SVML))
         return STATUS_HV_INVALID_DEVICE_STATE;
     return STATUS_SUCCESS;
 }
@@ -44,10 +46,9 @@ void SVM::BuildNestedPageTables(const PSHARED_VIRTUAL_PROCESSOR_DATA sharedData)
 }
 void SVM::ProtectSelf(PSHARED_VIRTUAL_PROCESSOR_DATA sharedData)
 {
-    static bool alreadyProtected = false;
-    if (alreadyProtected)
+    static volatile LONG alreadyProtected = 0;
+    if (_InterlockedCompareExchange(&alreadyProtected, 1, 0) != 0)
         return;
-    alreadyProtected = true;
     ULONG64 driverVirtualBase = 0;
     SIZE_T driverSize = 0;
     const NTSTATUS status = Utils::GetCurrentDriverInfo(&driverVirtualBase, &driverSize);
@@ -66,6 +67,8 @@ void SVM::ProtectSelf(PSHARED_VIRTUAL_PROCESSOR_DATA sharedData)
             if (driverPhysicalBase < mappingEnd && driverPhysicalEnd > mappingBase)
             {
                 PD_ENTRY_2MB* newPdTable = reinterpret_cast<PD_ENTRY_2MB*>(Utils::GetPreallocatedPool(sizeof(PD_ENTRY_2MB) * 512));
+                if (!newPdTable)
+                    KeBugCheck(MEMORY1_INITIALIZATION_FAILED);
                 for (ULONG64 pdIndex = 0; pdIndex < 512; pdIndex++)
                 {
                     const ULONG64 pdMappingBase = mappingBase + pdIndex * PAGE_SIZE_2MB;
@@ -73,6 +76,8 @@ void SVM::ProtectSelf(PSHARED_VIRTUAL_PROCESSOR_DATA sharedData)
                     if (driverPhysicalBase < pdMappingEnd && driverPhysicalEnd > pdMappingBase)
                     {
                         PT_ENTRY_4KB* newPtTable = reinterpret_cast<PT_ENTRY_4KB*>(Utils::GetPreallocatedPool(sizeof(PT_ENTRY_4KB) * 512));
+                        if (!newPtTable)
+                            KeBugCheck(MEMORY1_INITIALIZATION_FAILED);
                         for (ULONG64 ptIndex = 0; ptIndex < 512; ptIndex++)
                         {
                             const ULONG64 pageMappingBase = pdMappingBase + ptIndex * PAGE_SIZE_4KB;
@@ -131,10 +136,22 @@ void SVM::BuildPermissionMap(const PVOID permissionMap)
     const ULONG offset = SECOND_MSRPM_OFFSET + offsetFrom2ndBase;
     RtlSetBits(&bitmapHeader, offset + 1, 1);
 }
-static bool VirtualizedProcessors[64] = { 0 };
+static ULONG CurrentProcessorIndex()
+{
+    PROCESSOR_NUMBER number;
+    number.Group = 0;
+    number.Number = 0;
+    number.Reserved = 0;
+    KeGetCurrentProcessorNumberEx(&number);
+    return (ULONG)(number.Group * 64 + number.Number);
+}
+static const ULONG kMaxVirtualizedProcessors = 256;
+static bool VirtualizedProcessors[kMaxVirtualizedProcessors] = { 0 };
 bool SVM::CheckAndSetInstalled()
 {
-    const ULONG processorIndex = KeGetCurrentProcessorNumber();
+    const ULONG processorIndex = CurrentProcessorIndex();
+    if (processorIndex >= kMaxVirtualizedProcessors)
+        return true;
     if (VirtualizedProcessors[processorIndex])
         return true;
     VirtualizedProcessors[processorIndex] = true;
@@ -157,7 +174,7 @@ UINT16 SVM::GetSegmentAccessRights(const UINT16 segmentSelector, const ULONG_PTR
 }
 void SVM::PrepareForVirtualization(const PVIRTUAL_PROCESSOR_DATA vpData, const PSHARED_VIRTUAL_PROCESSOR_DATA sharedVpData, const PCONTEXT contextRecord)
 {
-    const ULONG processorIndex = KeGetCurrentProcessorNumber();
+    const ULONG processorIndex = CurrentProcessorIndex();
     vpData->HostStackLayout.ProcessorIndex = processorIndex;
     DESCRIPTOR_TABLE_REGISTER gdtr, idtr;
     _sgdt(&gdtr);
@@ -221,8 +238,8 @@ NTSTATUS SVM::VirtualizeProcessor(const PVOID context)
     if (!CheckAndSetInstalled())
     {
         const PSHARED_VIRTUAL_PROCESSOR_DATA sharedVpData = static_cast<PSHARED_VIRTUAL_PROCESSOR_DATA>(context);
-        AD::InitProcessor(KeGetCurrentProcessorNumber());
-        Spoof::RegisterVp((ULONG)KeGetCurrentProcessorNumber(), vpData);
+        AD::InitProcessor(CurrentProcessorIndex());
+        Spoof::RegisterVp(CurrentProcessorIndex(), vpData);
         __writemsr(IA32_MSR_EFER, __readmsr(IA32_MSR_EFER) | EFER_SVME);
         PrepareForVirtualization(vpData, sharedVpData, contextRecord);
         LaunchVM(&vpData->HostStackLayout.GuestVmcbPa);

@@ -25,7 +25,8 @@ NTSTATUS ad_init_vcpu(PAD_VCPU_STATE state, ULONG processor_index)
     state->cpuid_fallback[3] = regs[3];
     __cpuid(regs, 1);
     state->cpuid_leaf1_ecx = regs[2];
-    state->has_xsave = ((UINT32)state->cpuid_leaf1_ecx >> 26) & 1u;
+    state->has_xsave = (((UINT32)state->cpuid_leaf1_ecx >> 26) & 1u) &&
+                       (((UINT32)state->cpuid_leaf1_ecx >> 27) & 1u);
     state->xcr0_valid_mask = 0;
     if (state->has_xsave && state->cpuid_max_leaf >= 0xD) {
         __cpuidex(regs, 0xD, 0);
@@ -40,7 +41,7 @@ NTSTATUS ad_init_vcpu(PAD_VCPU_STATE state, ULONG processor_index)
         state->has_nrips = ((UINT32)regs[3] >> 3) & 1u;
         state->has_tscrate = ((UINT32)regs[3] >> 4) & 1u;
     }
-    state->host_xcr0 = _xgetbv(0);
+    state->host_xcr0 = state->has_xsave ? _xgetbv(0) : 1;
     state->guest_xcr0 = state->host_xcr0;
     state->xcr0_guest_dirty = 0;
     state->guest_tsc_adjust = 0;
@@ -53,13 +54,13 @@ NTSTATUS ad_init_vcpu(PAD_VCPU_STATE state, ULONG processor_index)
 }
 void ad_vmexit_entry(PAD_VCPU_STATE state)
 {
-    if (state->guest_xcr0 != state->host_xcr0) {
+    if (state->has_xsave && state->guest_xcr0 != state->host_xcr0) {
         _xsetbv(0, state->host_xcr0);
     }
 }
 void ad_vmexit_exit(PAD_VCPU_STATE state, void* vmcb)
 {
-    if (state->xcr0_guest_dirty) {
+    if (state->has_xsave && state->xcr0_guest_dirty) {
         if (state->guest_xcr0 != state->host_xcr0)
             _xsetbv(0, state->guest_xcr0);
     }
@@ -98,7 +99,7 @@ void ad_configure_vmcb(void* vmcb, void* msrpm_va, UINT64 msrpm_pa)
     INT32 cpuidN[4];
     UINT32 has_tscrate = 0;
     if (!vmcb || !msrpm_va) return;
-    if (!msrpm_pa || (msrpm_pa & 0x1FFF)) return;
+    if (!msrpm_pa || (msrpm_pa & 0xFFF)) return;
     __cpuid(cpuid1, 1);
     __cpuid(cpuidN, 0x80000000);
     if ((UINT32)cpuidN[0] >= 0x8000000A) {
@@ -220,6 +221,10 @@ BOOLEAN ad_handle_msr(PAD_VCPU_STATE state, void* vmcb, PGUEST_REGS regs)
             UINT64 cur = VMCB_U64(vmcb, VMCB_GUEST_EFER);
             UINT64 nv = (cur & ~wr) | (value & wr);
             nv |= EFER_SVME;
+            if ((cur & (1ULL << 10)) && !(nv & (1ULL << 8))) {
+                INJECT_GP_CODE(vmcb, 0);
+                return TRUE;
+            }
             VMCB_U64(vmcb, VMCB_GUEST_EFER) = nv;
         }
         svm_advance_rip(state, vmcb, 2);
@@ -276,7 +281,7 @@ BOOLEAN ad_handle_msr(PAD_VCPU_STATE state, void* vmcb, PGUEST_REGS regs)
 }
 static BOOLEAN xcr0_value_valid(UINT64 v)
 {
-    if (!(v & 1ULL)) return FALSE;
+    if ((v & 3ULL) != 3ULL) return FALSE;
     if ((v & 4ULL) && !(v & 2ULL)) return FALSE;
     if (!!(v & 8ULL) != !!(v & 16ULL)) return FALSE;
     if (v & 0xE0ULL) {
@@ -291,6 +296,10 @@ BOOLEAN ad_handle_xsetbv(PAD_VCPU_STATE state, void* vmcb, PGUEST_REGS regs)
 {
     UINT32 xcr_index = (UINT32)regs->Rcx;
     UINT64 xcr_value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT64)(UINT32)regs->Rax;
+    if (!state->has_xsave) {
+        INJECT_UD(vmcb);
+        return TRUE;
+    }
     if (xcr_index != 0) {
         INJECT_GP_CODE(vmcb, 0);
         return TRUE;

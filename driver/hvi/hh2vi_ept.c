@@ -12,6 +12,15 @@ struct Hh2EptShadow { volatile UINT64* Leaf; UINT64 Orig; };
 static struct Hh2EptShadow g_EptShadow[HH2_EPT_SHADOWS];
 static volatile long g_EptShadowCount;
 static PSHV_VP_DATA g_FirstVp;
+static volatile long g_EptLock;
+int Hh2EptTryLock(void)
+{
+    return _InterlockedCompareExchange(&g_EptLock, 1, 0) == 0;
+}
+void Hh2EptUnlock(void)
+{
+    _InterlockedExchange(&g_EptLock, 0);
+}
 void Hh2EptInitPool(void)
 {
     UINT32 i;
@@ -32,6 +41,10 @@ void* Hh2EptAllocTable(void)
 void Hh2EptReset(void)
 {
     long n, i;
+    long spins = 0;
+    while (!Hh2EptTryLock()) {
+        if (++spins > 2000000) return;
+    }
     n = g_EptShadowCount;
     for (i = n - 1; i >= 0; i--) {
         if (g_EptShadow[i].Leaf) {
@@ -40,6 +53,7 @@ void Hh2EptReset(void)
         }
     }
     g_EptShadowCount = 0;
+    Hh2EptUnlock();
 }
 static UINT64* Hh2EptVaFromPa(UINT64 pa)
 {
@@ -56,6 +70,7 @@ void Hh2EptInstall(void* vpOpaque, UINT64 gpa, UINT64 shadowPa)
     UINT64 old, flags, base2m, tablePa;
     UINT64* pt;
     if (!vp) return;
+    if (!vp->EptControls) return;
     if (!g_FirstVp) g_FirstVp = vp;
     i = (UINT32)((gpa >> 30) & 0x1FF);
     j = (UINT32)((gpa >> 21) & 0x1FF);
@@ -76,7 +91,7 @@ void Hh2EptInstall(void* vpOpaque, UINT64 gpa, UINT64 shadowPa)
             g_EptTbl[g_EptTblCount].Va = tbl;
             g_EptTblCount++;
         }
-        vp->Epde[i][j].AsUlonglong = (tablePa & ~0xFFFULL) | flags;
+        vp->Epde[i][j].AsUlonglong = (tablePa & ~0xFFFULL) | (flags & 0x7ULL);
         pt = tbl;
     } else {
         pt = Hh2EptVaFromPa(old & 0x000FFFFFFFFFF000ULL);
@@ -94,6 +109,7 @@ void Hh2EptFlush(void)
     UINT64 eptp;
     struct { UINT64 eptp; UINT64 reserved; } desc;
     if (!g_FirstVp) return;
+    if (!g_FirstVp->EptControls) return;
     eptp = (g_FirstVp->EptPml4PhysicalAddress & ~0xFFFULL) | (3ULL << 3) | 6ULL;
     desc.eptp = eptp;
     desc.reserved = 0;

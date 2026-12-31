@@ -22,13 +22,16 @@ NTSTATUS ad_vmx_init_vcpu(PAD_VMX_VCPU_STATE state, ULONG processor_index)
     state->cpuid_fallback[1] = regs[1];
     state->cpuid_fallback[2] = regs[2];
     state->cpuid_fallback[3] = regs[3];
-    if (state->cpuid_max_leaf >= 0xD) {
+    state->has_xsave = 0;
+    if ((state->cpuid_max_leaf >= 0xD) &&
+        ((state->cpuid_leaf1_ecx & ((1 << 26) | (1 << 27))) == ((1 << 26) | (1 << 27)))) {
         __cpuidex(regs, 0xD, 0);
         state->xcr0_valid_mask = ((UINT64)(UINT32)regs[3] << 32) | (UINT64)(UINT32)regs[0];
+        state->has_xsave = 1;
     } else {
         state->xcr0_valid_mask = 0x1;
     }
-    state->host_xcr0 = _xgetbv(0);
+    state->host_xcr0 = state->has_xsave ? _xgetbv(0) : 1;
     state->guest_xcr0 = state->host_xcr0;
     state->xcr0_guest_dirty = 0;
     state->tsc_offset = 0;
@@ -42,16 +45,22 @@ NTSTATUS ad_vmx_init_vcpu(PAD_VMX_VCPU_STATE state, ULONG processor_index)
 }
 void ad_vmx_vmexit_entry(PAD_VMX_VCPU_STATE state)
 {
-    if (state->guest_xcr0 != state->host_xcr0)
+    if (state->has_xsave && state->guest_xcr0 != state->host_xcr0)
         _xsetbv(0, state->host_xcr0);
 }
 void ad_vmx_vmexit_exit(PAD_VMX_VCPU_STATE state)
 {
-    if (state->xcr0_guest_dirty) {
+    if (state->has_xsave && state->xcr0_guest_dirty) {
         if (state->guest_xcr0 != state->host_xcr0)
             _xsetbv(0, state->guest_xcr0);
     }
     __vmx_vmwrite(VMX_TSC_OFFSET, (size_t)state->tsc_offset);
+}
+static __forceinline BOOLEAN vmx_guest_is_cpl0(void)
+{
+    size_t cs = 0;
+    __vmx_vmread(VMX_GUEST_CS_SELECTOR, &cs);
+    return ((cs & 3u) == 0) ? TRUE : FALSE;
 }
 void ad_vmx_configure_vmcs(PAD_VMX_VCPU_STATE state, UINT8* msr_bitmap_va)
 {
@@ -137,6 +146,10 @@ BOOLEAN ad_vmx_handle_msr_read(PAD_VMX_VCPU_STATE state, PVMX_GUEST_REGS regs)
 {
     UINT32 msr = (UINT32)regs->Rcx;
     UINT64 value = 0;
+    if (!vmx_guest_is_cpl0()) {
+        VMX_INJECT_GP();
+        return TRUE;
+    }
     if (msr >= MSR_HV_RANGE_START && msr <= MSR_HV_RANGE_END) {
         VMX_INJECT_GP();
         return TRUE;
@@ -167,6 +180,10 @@ BOOLEAN ad_vmx_handle_msr_write(PAD_VMX_VCPU_STATE state, PVMX_GUEST_REGS regs)
 {
     UINT32 msr = (UINT32)regs->Rcx;
     UINT64 value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT64)(UINT32)regs->Rax;
+    if (!vmx_guest_is_cpl0()) {
+        VMX_INJECT_GP();
+        return TRUE;
+    }
     if (msr >= MSR_HV_RANGE_START && msr <= MSR_HV_RANGE_END) {
         VMX_INJECT_GP();
         return TRUE;
@@ -213,7 +230,7 @@ BOOLEAN ad_vmx_handle_msr_write(PAD_VMX_VCPU_STATE state, PVMX_GUEST_REGS regs)
 }
 static BOOLEAN vmx_xcr0_value_valid(UINT64 v)
 {
-    if (!(v & 1ULL)) return FALSE;
+    if ((v & 3ULL) != 3ULL) return FALSE;
     if ((v & 4ULL) && !(v & 2ULL)) return FALSE;
     if (!!(v & 8ULL) != !!(v & 16ULL)) return FALSE;
     if (v & 0xE0ULL) {
@@ -228,6 +245,8 @@ BOOLEAN ad_vmx_handle_xsetbv(PAD_VMX_VCPU_STATE state, PVMX_GUEST_REGS regs)
 {
     UINT32 xcr = (UINT32)regs->Rcx;
     UINT64 value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT64)(UINT32)regs->Rax;
+    if (!vmx_guest_is_cpl0()) { VMX_INJECT_GP(); return TRUE; }
+    if (!state->has_xsave) { VMX_INJECT_UD(); return TRUE; }
     if (xcr != 0) { VMX_INJECT_GP(); return TRUE; }
     if (value & ~state->xcr0_valid_mask) { VMX_INJECT_GP(); return TRUE; }
     if (!vmx_xcr0_value_valid(value)) { VMX_INJECT_GP(); return TRUE; }
@@ -311,11 +330,16 @@ BOOLEAN ad_vmx_handle_cr_access(PAD_VMX_VCPU_STATE state, PVMX_GUEST_REGS regs)
     }
     if (cr_num != 4)
         return FALSE;
+    if (!vmx_guest_is_cpl0()) {
+        VMX_INJECT_GP();
+        return TRUE;
+    }
     if (access_type == 0) {
-        UINT64 fixed0 = __readmsr(0x487);
-        UINT64 fixed1 = __readmsr(0x488);
+        UINT64 fixed0 = __readmsr(0x488);   /* IA32_VMX_CR4_FIXED0: bits that must be 1 */
+        UINT64 fixed1 = __readmsr(0x489);   /* IA32_VMX_CR4_FIXED1: bits that may be 1 */
         UINT64 candidate = reg_value | CR4_VMXE;
-        if ((candidate & ~fixed1) != 0 || ((candidate | fixed0) != candidate)) {
+        if ((candidate & ~fixed1) != 0 || ((candidate | fixed0) != candidate) ||
+            !(candidate & (1ULL << 5))) {   /* PAE must stay set for IA-32e guests */
             VMX_INJECT_GP();
             return TRUE;
         }

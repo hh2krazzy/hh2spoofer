@@ -5,6 +5,7 @@
 #include <winioctl.h>
 #include <vector>
 #include <fstream>
+#include <cstdio>
 #include "kdmapper.hpp"
 #include "utils.hpp"
 #include "intel_driver.hpp"
@@ -37,9 +38,12 @@ namespace HVLoader
         return std::string(w.begin(), w.end());
     }
 
+    static bool g_mapped = false;
+
     bool Load(std::string& message)
     {
         if (HVBridge::IsLoaded()) { message = "Driver already loaded"; return true; }
+        if (g_mapped) { message = "Driver already mapped this session; reboot to remap"; return false; }
 
         HVBridge::CpuVendor v = HVBridge::DetectCpuVendor();
         std::wstring name, rel;
@@ -83,13 +87,23 @@ namespace HVLoader
         }
 
         NTSTATUS exitCode = 0;
-        bool ok = kdmapper::MapDriver(image.data(), 0, 0, true, true,
+        bool ok = kdmapper::MapDriver(image.data(), 0, 0, false, true,
             kdmapper::AllocationMode::AllocatePool, false, nullptr, &exitCode);
         intel_driver::Unload();
 
         if (!ok) { message = "kdmapper: map failed"; return false; }
 
-        if (HVBridge::IsLoaded()) { message = "Driver mapped and connected"; return true; }
+        g_mapped = true;
+        if (!NT_SUCCESS(exitCode)) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), "Driver entry returned 0x%08X", (unsigned)exitCode);
+            message = buf;
+            return false;
+        }
+        for (int i = 0; i < 50; i++) {
+            if (HVBridge::IsLoaded()) { message = "Driver mapped and connected"; return true; }
+            Sleep(100);
+        }
         message = "Driver mapped, hypervisor not answering";
         return false;
     }

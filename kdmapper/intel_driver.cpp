@@ -288,6 +288,7 @@ NTSTATUS intel_driver::Unload() {
 	if (hDevice && hDevice != INVALID_HANDLE_VALUE) {
 		CloseHandle(hDevice);
 	}
+	hDevice = 0;
 	auto status = service::StopAndRemove(GetDriverNameW());
 	if (!NT_SUCCESS(status))
 		return status;

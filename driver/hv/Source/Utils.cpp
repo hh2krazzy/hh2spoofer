@@ -145,22 +145,6 @@ PVOID Utils::AllocatePageAligned(const SIZE_T size)
     RtlZeroMemory(allocated, size);
     return allocated;
 }
-PEPROCESS Utils::GetNextProcess(PEPROCESS input)
-{
-    const PLIST_ENTRY currentListEntry = reinterpret_cast<PLIST_ENTRY>(reinterpret_cast<ULONG64>(input) + Global::Offsets::ActiveProcessLinks);
-    PLIST_ENTRY nextListEntry = currentListEntry->Flink;
-    return reinterpret_cast<PEPROCESS>(reinterpret_cast<ULONG64>(nextListEntry) - Global::Offsets::ActiveProcessLinks);
-}
-PEPROCESS Utils::FindProcess(const HANDLE processId)
-{
-    for (PEPROCESS current = PsInitialSystemProcess; current != nullptr; current = GetNextProcess(current))
-    {
-        const HANDLE currentId = PsGetProcessId(current);
-        if (currentId == processId)
-            return current;
-    }
-    return nullptr;
-}
 bool Utils::CheckMSR(UINT32 msr)
 {
     if (((msr > 0) && (msr < 0x00001FFF)) || ((msr > 0xC0000000) && (msr < 0xC0002FFF)) || (msr > 0xC0010000) && (msr < 0xC0011FFF))
@@ -174,14 +158,6 @@ bool Utils::ValidUsermodeAddress(const ULONG64 address)
     if (address > 0x7FFFFFFFFFFF)
         return false;
     return true;
-}
-void Utils::ReferenceObject(PVOID object)
-{
-    _InterlockedIncrement64(static_cast<volatile LONG64*>(object) - 6);
-}
-void Utils::DereferenceObject(PVOID object)
-{
-    _InterlockedExchangeAdd64(static_cast<volatile LONG64*>(object) - 6, -1);
 }
 PVOID Utils::GetPreallocatedPool(SIZE_T size)
 {

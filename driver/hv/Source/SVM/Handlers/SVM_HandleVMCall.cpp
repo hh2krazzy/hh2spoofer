@@ -10,18 +10,10 @@ __forceinline void HandleCheckPresence(const SVM::PVIRTUAL_PROCESSOR_DATA vpData
     UNREFERENCED_PARAMETER(vpData);
     guestContext->VpRegs->Rax = Shared::COMM_CHECK;
 }
-void HandleGetProcess(const SVM::PVIRTUAL_PROCESSOR_DATA vpData, const SVM::PGUEST_CONTEXT guestContext)
-{
-    UNREFERENCED_PARAMETER(vpData);
-    const ULONG64 processId = guestContext->VpRegs->R8;
-    guestContext->VpRegs->Rax = reinterpret_cast<ULONG64>(Utils::FindProcess(reinterpret_cast<HANDLE>(processId)));
-}
 void HandleGetDirectoryBase(const SVM::PVIRTUAL_PROCESSOR_DATA vpData, const SVM::PGUEST_CONTEXT guestContext)
 {
-    UNREFERENCED_PARAMETER(vpData);
-    const ULONG64 targetProcess = guestContext->VpRegs->R8;
-    Utils::ReferenceObject(reinterpret_cast<PEPROCESS>(targetProcess));
-    guestContext->VpRegs->Rax = Memory::GetDirectoryBase(reinterpret_cast<PEPROCESS>(targetProcess));
+    const ULONG64 cr3 = vpData->GuestVmcb.StateSaveArea.Cr3 & ~0xFFFULL;
+    guestContext->VpRegs->Rax = (cr3 != 0 && cr3 < (1ULL << 48)) ? cr3 : 0;
 }
 void HandleCopyProcessMemory(const SVM::PVIRTUAL_PROCESSOR_DATA vpData, const SVM::PGUEST_CONTEXT guestContext)
 {
@@ -69,9 +61,6 @@ void SVM::HandleVMCall(const PVIRTUAL_PROCESSOR_DATA vpData, const PGUEST_CONTEX
         case Shared::CheckPresence:
             HandleCheckPresence(vpData, guestContext);
             break;
-        case Shared::GetProcess:
-            HandleGetProcess(vpData, guestContext);
-            break;
         case Shared::GetDirectoryBase:
             HandleGetDirectoryBase(vpData, guestContext);
             break;
@@ -106,5 +95,10 @@ void SVM::HandleVMCall(const PVIRTUAL_PROCESSOR_DATA vpData, const PGUEST_CONTEX
         InjectGeneralProtectionException(vpData);
         return;
     }
-    vpData->GuestVmcb.StateSaveArea.Rip = vpData->GuestVmcb.ControlArea.NRip;
+    {
+        const UINT64 nextRip = vpData->GuestVmcb.ControlArea.NRip;
+        vpData->GuestVmcb.StateSaveArea.Rip = (nextRip != 0)
+            ? nextRip
+            : (vpData->GuestVmcb.StateSaveArea.Rip + 3);
+    }
 }

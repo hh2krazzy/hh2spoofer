@@ -19,8 +19,4 @@ namespace Global
 {
     inline PVOID BlankPage = nullptr;
     inline PVOID PreallocatedPools[512];
-    namespace Offsets
-    {
-        inline ULONG64 ActiveProcessLinks = 0x448;
-    }
 }

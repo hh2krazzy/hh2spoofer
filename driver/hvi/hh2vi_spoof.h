@@ -10,3 +10,5 @@ void*  Hh2EptAllocTable(void);
 void   Hh2EptInstall(void* vp, UINT64 gpa, UINT64 shadowPa);
 void   Hh2EptFlush(void);
 void   Hh2EptReset(void);
+int    Hh2EptTryLock(void);
+void   Hh2EptUnlock(void);

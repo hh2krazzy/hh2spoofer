@@ -48,6 +48,49 @@ typedef struct _SHV_DPC_CONTEXT
 #define KGDT64_R3_DATA      0x28
 #define KGDT64_R3_CMTEB     0x50
 PVOID g_PowerCallbackRegistration;
+static KEVENT g_SystemCr3Event;
+static UINT64 g_SystemCr3;
+static VOID ShvOsCaptureSystemCr3Thread (
+    _In_ PVOID Context
+    )
+{
+    UNREFERENCED_PARAMETER(Context);
+    g_SystemCr3 = __readcr3();
+    KeSetEvent(&g_SystemCr3Event, IO_NO_INCREMENT, FALSE);
+}
+UINT64 ShvOsGetSystemCr3 (
+    VOID
+    )
+{
+    HANDLE threadHandle = NULL;
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    g_SystemCr3 = 0;
+    KeInitializeEvent(&g_SystemCr3Event, NotificationEvent, FALSE);
+    status = PsCreateSystemThread(&threadHandle,
+                                  THREAD_ALL_ACCESS,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  ShvOsCaptureSystemCr3Thread,
+                                  NULL);
+    if (!NT_SUCCESS(status) || (threadHandle == NULL))
+    {
+        return 0;
+    }
+    ZwClose(threadHandle);
+    timeout.QuadPart = -50000000LL;
+    status = KeWaitForSingleObject(&g_SystemCr3Event,
+                                   Executive,
+                                   KernelMode,
+                                   FALSE,
+                                   &timeout);
+    if (status != STATUS_SUCCESS)
+    {
+        return 0;
+    }
+    return g_SystemCr3;
+}
 NTSTATUS
 FORCEINLINE
 ShvOsErrorToError (
@@ -129,9 +172,11 @@ PowerCallback (
 }
 VOID
 ShvOsFreeContiguousAlignedMemory (
-    _In_ PVOID BaseAddress
+    _In_ PVOID BaseAddress,
+    _In_ SIZE_T Size
     )
 {
+    UNREFERENCED_PARAMETER(Size);
     MmFreeContiguousMemory(BaseAddress);
 }
 PVOID
@@ -186,7 +231,12 @@ ShvOsGetCurrentProcessorNumber (
     VOID
     )
 {
-    return (INT32)KeGetCurrentProcessorNumberEx(NULL);
+    PROCESSOR_NUMBER number;
+    number.Group = 0;
+    number.Number = 0;
+    number.Reserved = 0;
+    KeGetCurrentProcessorNumberEx(&number);
+    return (INT32)(number.Group * 64 + number.Number);
 }
 INT32
 ShvOsGetActiveProcessorCount (
@@ -212,7 +262,11 @@ DriverUnload (
     )
 {
     UNREFERENCED_PARAMETER(DriverObject);
-    ExUnregisterCallback(g_PowerCallbackRegistration);
+    if (g_PowerCallbackRegistration != NULL)
+    {
+        ExUnregisterCallback(g_PowerCallbackRegistration);
+        g_PowerCallbackRegistration = NULL;
+    }
     ShvUnload();
 }
 NTSTATUS
@@ -230,7 +284,10 @@ DriverEntry (
                                        OBJ_CASE_INSENSITIVE |
                                        OBJ_KERNEL_HANDLE);
     UNREFERENCED_PARAMETER(RegistryPath);
-    DriverObject->DriverUnload = DriverUnload;
+    if (DriverObject != NULL)
+    {
+        DriverObject->DriverUnload = DriverUnload;
+    }
     status = ExCreateCallback(&callbackObject, &objectAttributes, FALSE, TRUE);
     if (!NT_SUCCESS(status))
     {

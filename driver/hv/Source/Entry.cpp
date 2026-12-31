@@ -1,15 +1,5 @@
 #include "Global.h"
 #include "Spoof/Spoof.h"
-NTSTATUS GetOffsets()
-{
-    UNICODE_STRING stringPsGetProcessId;
-    RtlInitUnicodeString(&stringPsGetProcessId, L"PsGetProcessId");
-    BYTE* routinePsGetProcessId = static_cast<BYTE*>(MmGetSystemRoutineAddress(&stringPsGetProcessId));
-    if (!routinePsGetProcessId)
-        return STATUS_NOT_FOUND;
-    Global::Offsets::ActiveProcessLinks = *reinterpret_cast<UINT32*>(routinePsGetProcessId + 3) + 8;
-    return STATUS_SUCCESS;
-}
 NTSTATUS PreallocatePools()
 {
     for (UINT32 i = 0; i < ARRAYSIZE(Global::PreallocatedPools); i++)
@@ -25,9 +15,6 @@ EXTERN_C NTSTATUS Entry()
     if (!Memory::PreparePages())
         return STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS status = SVM::CheckSupport();
-    if (!NT_SUCCESS(status))
-        return status;
-    status = GetOffsets();
     if (!NT_SUCCESS(status))
         return status;
     status = PreallocatePools();

@@ -121,7 +121,8 @@ ULONG64 kdmapper::MapDriver(BYTE* data, ULONG64 param1, ULONG64 param2, bool fre
 		if (!FixSecurityCookie(local_image_base, kernel_image_base ))
 		{
 			kdmLog(L"[-] Failed to fix cookie" << std::endl);
-			return 0;
+			kernel_image_base = realBase;
+			break;
 		}
 		if (!ResolveImports(portable_executable::GetImports(local_image_base))) {
 			kdmLog(L"[-] Failed to resolve imports" << std::endl);
@@ -188,6 +189,12 @@ ULONG64 kdmapper::MapDriver(BYTE* data, ULONG64 param1, ULONG64 param2, bool fre
 		}
 		NTSTATUS status = 0;
 		if (!intel_driver::CallKernelFunction(&status, address_of_entry_point, (PassAllocationAddressAsFirstParam ? realBase : param1), param2)) {
+			if (intel_driver::g_HookRestoreFailed) {
+				kdmLog(L"[!] Hook restore failed after entry ran - keeping image mapped" << std::endl);
+				if (exitCode)
+					*exitCode = STATUS_UNSUCCESSFUL;
+				return realBase;
+			}
 			kdmLog(L"[-] Failed to call driver entry" << std::endl);
 			kernel_image_base = realBase;
 			break;
